@@ -15,6 +15,11 @@ try:
 except Exception:
     docx = None
 
+try:
+    from PIL import Image
+except Exception:
+    Image = None
+
 st.set_page_config(
     page_title="Straight Line Projection Studio",
     page_icon="📐",
@@ -140,7 +145,7 @@ st.markdown(
     """
     <div class="hero-box">
         <h1>📐 Straight Line Projection Studio (All 25 EG Problem Types)</h1>
-        <p>1. Paste/Upload Problem or Load Sample &nbsp;→&nbsp; 2. Follow Adaptive Step-by-Step Construction (4+ Steps) &nbsp;→&nbsp; 3. Check Final Answers</p>
+        <p>1. Paste/Upload Problem (Text, PDF, DOCX, JPG, PNG) or Load Sample &nbsp;→&nbsp; 2. Follow Step-by-Step Construction &nbsp;→&nbsp; 3. Check Measurements & Final Answers</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -271,6 +276,8 @@ def extract_text_from_upload(raw_bytes: bytes, filename: str) -> str:
             for row in tbl.rows:
                 parts.append(" | ".join(cell.text.strip() for cell in row.cells))
         return "\n".join(parts)
+    if name.endswith((".jpg", ".jpeg", ".png")):
+        return ""
     return raw_bytes.decode("utf-8", errors="ignore")
 
 
@@ -296,7 +303,7 @@ def parse_eg_problem(text: str):
         extracted["fv"] = float(m_fv.group(1))
 
     m_tv = re.search(
-        r"(?:top\s*view|tv|plan|ab)\s*(?:length|measures|is|of|=|:)?\s*(\d+(?:\.\d+)?)\s*mm",
+        r"(?:top\s*view|tv|plan)(?: of the line)?\s*(?:length|measures|is|of|=|:)?\s*(\d+(?:\.\d+)?)\s*mm",
         tl_low,
     )
     if m_tv:
@@ -337,7 +344,19 @@ def parse_eg_problem(text: str):
     if m_be:
         extracted["beta"] = float(next(g for g in m_be.groups() if g is not None))
 
-    split_b = re.split(r"\b(?:the\s+)?end\s+b\b|\bpoint\s+b\b|\bend\s+s\b", tl_low, maxsplit=1)
+    for key, plane in (("theta", "hp"), ("phi", "vp")):
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(?:°|deg(?:rees)?)\s*(?:to|with)\s*(?:the\s*)?" + plane, tl_low)
+        if m:
+            extracted[key] = float(m.group(1))
+    roads = re.findall(r"bears?\s*(\d+(?:\.\d+)?)\s*°?\s*(north|south)[\s-]*(east|west)", tl_low)
+    slopes = re.findall(r"slope\s*of\s*(\d+(?:\.\d+)?)", tl_low)
+    for leg, road in zip(("ab", "ac"), roads):
+        extracted["bear_" + leg] = float(road[0])
+        extracted["dir_" + leg] = (road[1][0] + road[2][0]).upper()
+    for leg, value in zip(("ab", "ac"), slopes):
+        extracted["slope_" + leg] = float(value)
+
+    split_b = re.split(r"\b(?:the\s+)?end\s+b\b|\bpoint\s+b\b|\bend\s+s\b|\bend\s+q\b", tl_low, maxsplit=1)
     part_a = split_b[0]
     part_b = split_b[1] if len(split_b) > 1 else ""
 
@@ -404,7 +423,7 @@ def parse_eg_problem(text: str):
         detected_mode = MODES[17]
     elif "contained in vp" in tl_low or "lies in vp" in tl_low:
         detected_mode = MODES[18]
-    elif "ht" in tl_low and ("trace" in tl_low or "horizontal trace" in tl_low) and "h1" not in extracted:
+    elif re.search(r"\bht\b|horizontal trace", tl_low) and ("trace" in tl_low or "horizontal trace" in tl_low) and "h1" not in extracted:
         detected_mode = MODES[9]
         if "d1" in extracted:
             extracted["ht_dist"] = extracted["d1"]
@@ -414,7 +433,7 @@ def parse_eg_problem(text: str):
         detected_mode = MODES[1]
     elif ("h2" in extracted or "d2" in extracted) and "tl" not in extracted:
         detected_mode = MODES[1]
-    elif "tl" in extracted and ("h2" in extracted or "d2" in extracted):
+    elif "tl" in extracted and "h2" in extracted and "d2" in extracted:
         detected_mode = MODES[2]
     elif "tl" in extracted and ("theta" in extracted or "phi" in extracted) and ("alpha" in extracted or "beta" in extracted):
         detected_mode = MODES[3]
@@ -446,6 +465,11 @@ def parse_eg_problem(text: str):
     return detected_mode, extracted
 
 
+def split_questions(text):
+    parts = re.split(r"(?m)^\s*\d{1,2}[.)]\s+(?=[A-Z])", text)[1:]
+    return [" ".join(p.split()) for p in parts if len(p.split()) > 8]
+
+
 # ==============================================================================
 # 1. INPUT SECTION
 # ==============================================================================
@@ -453,7 +477,7 @@ st.markdown('<span class="section-badge">Section 1 • Input & Problem Analyzer<
 st.subheader("Paste / Upload Problem or Enter Parameters")
 
 with st.container(border=True):
-    st.markdown("**🔍 Auto-Detect Problem Type & Parameters (Type, Paste, or Upload Problem File)**")
+    st.markdown("**🔍 Auto-Detect Problem Type & Parameters (Type, Paste, or Upload Text/Doc/Image)**")
     p_col1, p_col2 = st.columns([1.6, 1.0])
     with p_col1:
         problem_text = st.text_area(
@@ -463,20 +487,40 @@ with st.container(border=True):
         )
     with p_col2:
         uploaded_prob = st.file_uploader(
-            "Or upload problem file (.txt, .pdf, .docx)",
-            type=["txt", "pdf", "docx"],
+            "Or upload problem file (.txt, .pdf, .docx, .jpg, .png)",
+            type=["txt", "pdf", "docx", "jpg", "jpeg", "png"],
         )
 
-    analyze_clicked = st.button("🔎 Identify Problem Type & Extract Parameters", width="stretch")
+    if uploaded_prob is not None:
+        ext_now = uploaded_prob.name.lower().rsplit(".", 1)[-1] if "." in uploaded_prob.name else ""
+        if ext_now in ("jpg", "jpeg", "png") and Image is not None:
+            img_preview = Image.open(io.BytesIO(uploaded_prob.getvalue()))
+            st.image(img_preview, caption=f"Uploaded image: {uploaded_prob.name}", use_container_width=True)
+
+    analyze_clicked = st.button("🔎 Identify Problem Type & Extract Parameters", use_container_width=True)
 
     if analyze_clicked:
         combined_text = (problem_text or "").strip()
+        is_image_upload = False
         if uploaded_prob is not None:
-            file_txt = extract_text_from_upload(uploaded_prob.getvalue(), uploaded_prob.name).strip()
-            combined_text = f"{combined_text}\n{file_txt}".strip()
+            ext_now = uploaded_prob.name.lower().rsplit(".", 1)[-1] if "." in uploaded_prob.name else ""
+            if ext_now in ("jpg", "jpeg", "png"):
+                is_image_upload = True
+            else:
+                file_txt = extract_text_from_upload(uploaded_prob.getvalue(), uploaded_prob.name).strip()
+                combined_text = f"{combined_text}\n{file_txt}".strip()
 
-        if not combined_text:
-            st.warning("Please type/paste a problem statement or upload a `.txt`, `.pdf`, or `.docx` file first.")
+        raw = problem_text or ""
+        if uploaded_prob is not None and not is_image_upload:
+            raw += "\n" + extract_text_from_upload(uploaded_prob.getvalue(), uploaded_prob.name)
+        st.session_state["questions"] = split_questions(raw)
+        if len(st.session_state["questions"]) > 1:
+            combined_text = st.session_state["questions"][0]
+
+        if not combined_text and is_image_upload:
+            st.info("Image uploaded for reference. OCR is not enabled in this build, so enter or paste the problem numbers in the text box or presets below.")
+        elif not combined_text:
+            st.warning("Please type/paste a problem statement or upload a `.txt`, `.pdf`, `.docx`, `.jpg`, or `.png` file first.")
         else:
             det_mode, det_params = parse_eg_problem(combined_text)
             st.session_state["detected_mode"] = det_mode
@@ -753,6 +797,13 @@ with st.container(border=True):
             theta_in = st.number_input("Inclination θ (deg)", min_value=0.0, max_value=89.0, value=theta_in, step=1.0)
             phi_in = st.number_input("Inclination φ (deg)", min_value=0.0, max_value=89.0, value=phi_in, step=1.0)
 
+    theta_in, phi_in = min(theta_in, 89.0), min(phi_in, 89.0)
+    dir_ab, dir_ac = active_data.get("dir_ab", "SE"), active_data.get("dir_ac", "NE")
+    if mode_num == 16:
+        dirs = ["NE", "SE", "SW", "NW"]
+        dir_ab = st.selectbox("Road AB quadrant", dirs, index=dirs.index(dir_ab))
+        dir_ac = st.selectbox("Road AC quadrant", dirs, index=dirs.index(dir_ac))
+
 
 def _clamp(val, low, high):
     return min(max(val, low), high)
@@ -809,13 +860,15 @@ def solve_eg_problem(mode_num, inp):
         s2 = math.radians(slope_ac)
 
         plan_ab = l_ab * math.cos(s1)
-        xb = plan_ab * math.sin(b1)
-        yb = -plan_ab * math.cos(b1)
+        dir_ab = inp.get("dir_ab", "SE")
+        dir_ac = inp.get("dir_ac", "NE")
+        xb = plan_ab * math.sin(b1) * (1 if "E" in dir_ab else -1)
+        yb = plan_ab * math.cos(b1) * (1 if "N" in dir_ab else -1)
         zb = -l_ab * math.sin(s1)
 
         plan_ac = l_ac * math.cos(s2)
-        xc = plan_ac * math.sin(b2)
-        yc = plan_ac * math.cos(b2)
+        xc = plan_ac * math.sin(b2) * (1 if "E" in dir_ac else -1)
+        yc = plan_ac * math.cos(b2) * (1 if "N" in dir_ac else -1)
         zc = -l_ac * math.sin(s2)
 
         bc_horiz = math.hypot(xb - xc, yb - yc)
@@ -824,16 +877,19 @@ def solve_eg_problem(mode_num, inp):
         slope_bc = math.degrees(math.atan2(bc_vert, max(bc_horiz, 1e-6)))
 
         steps = [
-            ("q6_s1", "Plot Common Origin & Plan Leg AB", f"Mark origin A and draw plan leg AB ({plan_ab:.2f} km at {bear_ab:.0f}° SE).", "Plot A in plan view and draw AB using slope-reduced horizontal length and bearing."),
-            ("q6_s2", "Plot Plan Leg AC & Closing Leg BC", f"Draw plan leg AC ({plan_ac:.2f} km at {bear_ac:.0f}° NE) and join BC ({bc_horiz:.2f} km).", "Plot C in plan view and connect B to C to obtain the horizontal plan distance of BC."),
+            ("q6_s1", "Plot Common Origin & Plan Leg AB", f"Mark origin A and draw plan leg AB ({plan_ab:.2f} km at {bear_ab:.0f}° {dir_ab}).", "Plot A in plan view and draw AB using slope-reduced horizontal length and bearing."),
+            ("q6_s2", "Plot Plan Leg AC & Closing Leg BC", f"Draw plan leg AC ({plan_ac:.2f} km at {bear_ac:.0f}° {dir_ac}) and join BC ({bc_horiz:.2f} km).", "Plot C in plan view and connect B to C to obtain the horizontal plan distance of BC."),
             ("q6_s3", "Draw Elevation Slopes from A'", f"Plot elevation rays from A' for B' (slope {slope_ab:.0f}°) and C' (slope {slope_ac:.0f}°).", "Draw elevation lines from A' using each road's true slope angle."),
             ("q6_s4", "Project Points Between Plan & Elevation", "Align vertical projectors linking B, C in plan with B', C' in elevation.", "Project B and C onto their elevation locus/slope lines."),
-            ("q6_s5", "True Length & Slope of BC", f"True length BC = {tl_bc:.2f} km and true slope θ = {slope_bc:.1f}°.", "Combine horizontal span BC with vertical elevation difference to find true length and slope."),
+            ("q6_s5", "True Length & Slope of BC", f"True length BC = {tl_bc:.2f} km and true slope θ = {slope_bc:.1f}°.", "Rotate BC horizontal in plan to get c2, project to c2' in elevation, and measure true length b'c2'."),
         ]
         return {
             "is_q6": True,
+            "feasibility_note": "",
             "q": {
                 "l_ab": l_ab, "l_ac": l_ac,
+                "bear_ab": bear_ab, "bear_ac": bear_ac,
+                "slope_ab": slope_ab, "slope_ac": slope_ac,
                 "plan_ab": plan_ab, "plan_ac": plan_ac,
                 "xb": xb, "yb": yb, "xc": xc, "yc": yc,
                 "zb": zb, "zc": zc,
@@ -858,12 +914,17 @@ def solve_eg_problem(mode_num, inp):
     dx = max(proj_dist, 1.0)
     fv_sign = 1.0
     tv_sign = -1.0
+    feasibility_note = ""
 
     if mode_num == 1:
         dh = tl * math.sin(math.radians(theta_in))
         dd = tl * math.sin(math.radians(phi_in))
-        rem = max(tl**2 - dh**2 - dd**2, 0.0)
-        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 12.0)
+        rem = tl**2 - dh**2 - dd**2
+        if rem <= 1.0:
+            feasibility_note = "Note: θ + φ exceeds 3D true-length projection limit; Δx is floored to preserve a readable construction."
+            dx = max(tl * math.cos(math.radians(max(theta_in, phi_in))), 14.0)
+        else:
+            dx = math.sqrt(rem)
         h_b = h_a + dh
         d_b = d_a + dd
 
@@ -873,34 +934,29 @@ def solve_eg_problem(mode_num, inp):
     elif mode_num == 3:
         dh = h_b - h_a
         dd = d_b - d_a
-        rem = max(tl**2 - dh**2 - dd**2, 0.0)
+        rem = tl**2 - dh**2 - dd**2
         if rem <= 1e-4:
+            feasibility_note = "Note: |h2 - h1| and |d2 - d1| exceed given TL; TL was adjusted to fit the endpoints."
             tl = max(math.sqrt(dh**2 + dd**2 + 1.0), 1.0)
-            dx = 12.0
+            dx = 14.0
         else:
-            dx = max(math.sqrt(rem), 8.0)
+            dx = math.sqrt(rem)
 
     elif mode_num == 4:
-        if "θ" in known_true:
-            dh = tl * math.sin(math.radians(true_ang))
-            if "α" in known_app:
-                fv_target = max(tl * math.cos(math.radians(app_ang)), abs(dh) + 8.0)
-                dx = math.sqrt(max(fv_target**2 - dh**2, 12.0))
-                dd = math.sqrt(max(tl**2 - dh**2 - dx**2, 0.0))
-            else:
-                tv_target = max(tl * math.cos(math.radians(app_ang)), 12.0)
-                dd = math.sqrt(max(tl**2 - dh**2, 0.0))
-                dx = math.sqrt(max(tv_target**2 - dd**2, 12.0))
-        else:
-            dd = tl * math.sin(math.radians(true_ang))
-            if "β" in known_app:
-                tv_target = max(tl * math.cos(math.radians(app_ang)), abs(dd) + 8.0)
-                dx = math.sqrt(max(tv_target**2 - dd**2, 12.0))
-                dh = math.sqrt(max(tl**2 - dd**2 - dx**2, 0.0))
-            else:
-                fv_target = max(tl * math.cos(math.radians(app_ang)), 12.0)
-                dh = math.sqrt(max(tl**2 - dd**2, 0.0))
-                dx = math.sqrt(max(fv_target**2 - dh**2, 12.0))
+        known = math.radians(true_ang)
+        app = math.radians(max(app_ang, 0.1))
+        with_hp = "θ" in known_true
+        first = tl * math.sin(known)          # dh if θ given, dd if φ given
+        same_view = ("α" in known_app) == with_hp
+        if same_view:                          # θ with α, or φ with β
+            dx = first / math.tan(app)
+        else:                                  # θ with β, or φ with α
+            dx = tl * math.cos(known) * math.cos(app)
+        rest_sq = tl**2 - first**2 - dx**2
+        if rest_sq < -1e-6:
+            feasibility_note = "These angles cannot occur together for this true length. Please check the values."
+        other = math.sqrt(max(rest_sq, 0.0))
+        dh, dd = (first, other) if with_hp else (other, first)
         h_b = h_a + dh
         d_b = d_a + dd
 
@@ -909,9 +965,11 @@ def solve_eg_problem(mode_num, inp):
         if abs(dd) >= tl:
             dd = math.copysign(0.95 * tl, dd if abs(dd) > 1e-6 else 1.0)
             d_b = d_a + dd
+        if tv_in > tl or tv_in < abs(dd):
+            feasibility_note = "Top view length must lie between |d2 - d1| and TL. Please check the values."
+        dx = math.sqrt(max(tv_in**2 - dd**2, 0.0))
         rem_fv_sq = max(tl**2 - dd**2, 1.0)
-        dh = math.sqrt(max(rem_fv_sq - max(tv_in**2 - dd**2, 0.0), 0.0))
-        dx = max(math.sqrt(max(tv_in**2 - dd**2, 1.0)), 8.0)
+        dh = math.sqrt(max(rem_fv_sq - dx**2, 0.0))
         h_b = h_a + dh
 
     elif mode_num == 6:
@@ -919,10 +977,11 @@ def solve_eg_problem(mode_num, inp):
         tv_eff = max(tv_in, 1.0)
         dx_sq = fv_eff**2 + tv_eff**2 - tl**2
         if dx_sq > 1.0:
-            dx = max(math.sqrt(dx_sq), 8.0)
+            dx = math.sqrt(dx_sq)
             dh = math.sqrt(max(fv_eff**2 - dx**2, 0.0))
             dd = math.sqrt(max(tv_eff**2 - dx**2, 0.0))
         else:
+            feasibility_note = "Note: TL is larger than sqrt(FV^2 + TV^2) sum-of-squares constraint; fallback Δx used."
             tl = max(math.sqrt(fv_eff**2 + tv_eff**2), 1.0)
             dx = max(min(fv_eff, tv_eff) * 0.7, 10.0)
             dh = math.sqrt(max(fv_eff**2 - dx**2, 0.0))
@@ -952,8 +1011,8 @@ def solve_eg_problem(mode_num, inp):
         frac = ratio_m / (ratio_m + ratio_n)
         dh = tl * math.sin(math.radians(theta_in))
         dd = tl * math.sin(math.radians(phi_in))
-        rem = max(tl**2 - dh**2 - dd**2, 0.0)
-        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 12.0)
+        rem = tl**2 - dh**2 - dd**2
+        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 14.0)
         h_a = h_mid - frac * dh
         d_a = d_mid - frac * dd
         h_b = h_mid + (1.0 - frac) * dh
@@ -975,20 +1034,20 @@ def solve_eg_problem(mode_num, inp):
         h_a, d_a = 0.0, 0.0
         dh = tl * math.sin(math.radians(theta_in))
         dd = tl * math.sin(math.radians(phi_in))
-        rem = max(tl**2 - dh**2 - dd**2, 0.0)
-        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 12.0)
+        rem = tl**2 - dh**2 - dd**2
+        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 14.0)
         h_b = dh
         d_b = dd
 
     elif mode_num == 13:
         dh = tl * math.sin(math.radians(plane_ang))
-        dx = max(tl * math.cos(math.radians(plane_ang)), 10.0)
+        dx = max(tl * math.cos(math.radians(plane_ang)), 0.0)
         d_b = d_a
         h_b = h_a + dh
 
     elif mode_num == 14:
         dd = tl * math.sin(math.radians(plane_ang))
-        dx = max(tl * math.cos(math.radians(plane_ang)), 10.0)
+        dx = max(tl * math.cos(math.radians(plane_ang)), 0.0)
         h_b = h_a
         d_b = d_a + dd
 
@@ -1002,14 +1061,14 @@ def solve_eg_problem(mode_num, inp):
         h_a = 0.0
         h_b = 0.0
         dd = tl * math.sin(math.radians(plane_ang))
-        dx = max(tl * math.cos(math.radians(plane_ang)), 10.0)
+        dx = max(tl * math.cos(math.radians(plane_ang)), 0.0)
         d_b = d_a + dd
 
     elif mode_num == 19:
         d_a = 0.0
         d_b = 0.0
         dh = tl * math.sin(math.radians(plane_ang))
-        dx = max(tl * math.cos(math.radians(plane_ang)), 10.0)
+        dx = max(tl * math.cos(math.radians(plane_ang)), 0.0)
         h_b = h_a + dh
 
     elif mode_num == 20:
@@ -1025,18 +1084,18 @@ def solve_eg_problem(mode_num, inp):
     elif mode_num == 22:
         h_b = h_a
         d_b = d_a
-        dx = max(tl, 12.0)
+        dx = max(tl, 14.0)
 
     elif mode_num == 23:
         h_a, d_a = 0.0, 0.0
         h_b, d_b = 0.0, 0.0
-        dx = max(tl, 12.0)
+        dx = max(tl, 14.0)
 
     elif mode_num == 25:
         dh = tl * math.sin(math.radians(theta_in))
         dd = tl * math.sin(math.radians(phi_in))
-        rem = max(tl**2 - dh**2 - dd**2, 0.0)
-        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 12.0)
+        rem = tl**2 - dh**2 - dd**2
+        dx = math.sqrt(rem) if rem > 1.0 else max(tl * math.cos(math.radians(max(theta_in, phi_in))), 14.0)
         h_b = h_a + dh
         d_b = d_a + dd
         if "1st Quadrant" in quadrant:
@@ -1052,7 +1111,7 @@ def solve_eg_problem(mode_num, inp):
     dd_final = d_b - d_a
     fv_len = math.hypot(dx, dh_final)
     tv_len = math.hypot(dx, dd_final)
-    if mode_num not in (2, 7, 10, 15, 16):
+    if mode_num != 16:
         tl = max(math.sqrt(dx**2 + dh_final**2 + dd_final**2), 1.0)
 
     theta_deg, phi_deg, alpha_deg, beta_deg = _angles_from_tl_and_views(
@@ -1064,15 +1123,20 @@ def solve_eg_problem(mode_num, inp):
     y_b_fv = fv_sign * h_b
     y_b_tv = tv_sign * d_b
 
-    x_off_b1_dash = tv_len if dx > 1e-4 else 0.0
-    x_off_b2 = fv_len if dx > 1e-4 else 0.0
+    frac_m = ratio_m / (ratio_m + ratio_n)
+    y_m_fv = y_a_fv + frac_m * (y_b_fv - y_a_fv)
+    y_m_tv = y_a_tv + frac_m * (y_b_tv - y_a_tv)
+    x_m = frac_m * dx
+
+    x_off_b1_dash = tv_len
+    x_off_b2 = fv_len
 
     ht_x_off = None
     ht_y_val = None
     vt_x_off = None
     vt_y_val = None
 
-    if abs(dh_final) > 1e-4 and dx > 1e-4:
+    if abs(dh_final) > 1e-4:
         t_h = -y_a_fv / (y_b_fv - y_a_fv)
         ht_x_off = t_h * dx
         ht_y_val = y_a_tv + t_h * (y_b_tv - y_a_tv)
@@ -1082,7 +1146,7 @@ def solve_eg_problem(mode_num, inp):
     else:
         ht_text = "Profile line — HT lies on the vertical projector"
 
-    if abs(dd_final) > 1e-4 and dx > 1e-4:
+    if abs(dd_final) > 1e-4:
         t_v = -y_a_tv / (y_b_tv - y_a_tv)
         vt_x_off = t_v * dx
         vt_y_val = y_a_fv + t_v * (y_b_fv - y_a_fv)
@@ -1098,7 +1162,7 @@ def solve_eg_problem(mode_num, inp):
         ("s_proj_to_locus", "Project Endpoints to Locus A' & Locus A", "Project b1' vertically to Locus A (b1) and b2 vertically to Locus A' (b2').", "Drop/raise vertical projectors from b1' to b1 on Locus A and from b2 to b2' on Locus A'."),
         ("s_apparent", "Construct Apparent Views a'b' & ab", f"Locate b' and b with apparent angles α = {alpha_deg:.2f}° and β = {beta_deg:.2f}°.", "Join a' to b' for Front View and a to b for Top View."),
         ("s_arcs", "Sweep Compass Arcs & Vertical Extensions", "Sweep Arc 1 (center a', radius a'b2' = FV) to b' and Arc 2 (center a, radius ab1 = TV) to b.", "Draw compass arcs from Locus A'/A to Locus B'/B and extend straight projector lines."),
-        ("s_final", "Finalize Object Lines & Traces (HT / VT)", "Darken final views, arc extensions, and locate HT / VT trace projections.", "Highlight FV (a'b'), TV (ab), true-length lines, compass arcs, and trace extensions."),
+        ("s_final", "Finalize Object Lines, Measurements & Traces", "Darken final views, dimension callouts (Δx, FV, TV, TL), and locate HT / VT.", "Highlight FV (a'b'), TV (ab), true-length lines, compass arcs, measurements, and traces."),
     ]
     if mode_num in (20, 21, 22, 23):
         steps = all_steps[:4]
@@ -1109,11 +1173,13 @@ def solve_eg_problem(mode_num, inp):
 
     return {
         "is_q6": False,
+        "mode_num": mode_num,
+        "feasibility_note": feasibility_note,
         "quadrant": quadrant,
-        "y_a_fv": y_a_fv,
-        "y_a_tv": y_a_tv,
-        "y_b_fv": y_b_fv,
-        "y_b_tv": y_b_tv,
+        "h_a": h_a, "d_a": d_a, "h_b": h_b, "d_b": d_b,
+        "y_a_fv": y_a_fv, "y_a_tv": y_a_tv,
+        "y_b_fv": y_b_fv, "y_b_tv": y_b_tv,
+        "x_m": x_m, "y_m_fv": y_m_fv, "y_m_tv": y_m_tv,
         "dx": dx,
         "x_off_b1_dash": x_off_b1_dash,
         "x_off_b2": x_off_b2,
@@ -1132,6 +1198,33 @@ def solve_eg_problem(mode_num, inp):
         "vt_text": vt_text,
         "steps": steps,
     }
+
+
+def _draw_dim_line(ax, p1, p2, text, offset=(0.0, 0.0), color="#93c5fd"):
+    x1, y1 = p1
+    x2, y2 = p2
+    ox, oy = offset
+    ax.annotate(
+        "",
+        xy=(x2 + ox, y2 + oy),
+        xytext=(x1 + ox, y1 + oy),
+        arrowprops=dict(arrowstyle="<->", color=color, lw=1.1, shrinkA=0, shrinkB=0),
+        zorder=8,
+    )
+    mx = 0.5 * (x1 + x2) + ox
+    my = 0.5 * (y1 + y2) + oy
+    ax.text(
+        mx,
+        my,
+        text,
+        color=color,
+        fontsize=7.6,
+        fontweight="bold",
+        ha="center",
+        va="bottom" if oy >= 0 else "top",
+        bbox=dict(boxstyle="round,pad=0.14", facecolor="#000000", edgecolor="none", alpha=0.82),
+        zorder=9,
+    )
 
 
 def _plot_compass_arc_and_extension(ax, cx, cy, rot_x, rot_y, app_x, app_y, tl_x, tl_y, color, label_txt, dir_sign=1.0):
@@ -1177,8 +1270,8 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
         ax.set_facecolor("#000000")
 
         y_xy = 0.0
-        y_a_elev = 1.85
-        y_a_plan = -2.15
+        y_a_elev = max(q["l_ab"], q["l_ac"]) * 0.7
+        y_a_plan = -max(q["l_ab"], q["l_ac"]) * 0.9
 
         xa = 0.0
         xb = q["xb"]
@@ -1262,6 +1355,22 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
                 label=f"TL b'c2' = {q['tl']:.2f} km (θ = {q['slope']:.1f}°)",
                 zorder=8,
             )
+            _draw_dim_line(
+                ax,
+                (x_c2, y_c2_plan),
+                (xb, yb_plan),
+                f"bc_horiz = {q['bc_horiz']:.2f} km",
+                offset=(0.0, -0.35),
+                color="#93c5fd",
+            )
+            _draw_dim_line(
+                ax,
+                (x_c2, y_c2_elev),
+                (xb, yb_elev),
+                f"TL = {q['tl']:.2f} km | θ = {q['slope']:.1f}°",
+                offset=(0.0, 0.35),
+                color="#ffffff",
+            )
 
         if step_key != "q6_s1":
             leg = ax.legend(loc="upper right", fontsize=7.8, frameon=True)
@@ -1286,6 +1395,7 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
     fig.patch.set_linewidth(1.5)
     ax.set_facecolor("#000000")
 
+    mode_num = d.get("mode_num", 1)
     x0 = 25.0
     y_a_dash = d["y_a_fv"]
     y_a = d["y_a_tv"]
@@ -1312,10 +1422,10 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
     pad_x = max(28.0, 0.25 * span_x)
     pad_y = max(30.0, 0.35 * span_y)
 
-    min_x = min(key_x) - pad_x
-    max_x = max(key_x) + pad_x + 22.0
-    min_y = min(key_y) - pad_y
-    max_y = max(key_y) + pad_y + 18.0
+    min_x = (min(key_x) - pad_x) * zoom_factor if zoom_factor != 1.0 else min(key_x) - pad_x
+    max_x = (max(key_x) + pad_x + 22.0) * zoom_factor if zoom_factor != 1.0 else max(key_x) + pad_x + 22.0
+    min_y = (min(key_y) - pad_y) * zoom_factor if zoom_factor != 1.0 else min(key_y) - pad_y
+    max_y = (max(key_y) + pad_y + 18.0) * zoom_factor if zoom_factor != 1.0 else max(key_y) + pad_y + 18.0
 
     ax.grid(True, linestyle=":", linewidth=0.6, color="#1d4ed8", alpha=0.45)
 
@@ -1335,7 +1445,10 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
     ax.text(min_x + 2.0, loc_a_dash_y, "Locus A'", color="#93c5fd", fontsize=7.5)
     ax.text(min_x + 2.0, loc_a_y, "Locus A", color="#93c5fd", fontsize=7.5)
 
-    if step_key != "s_base":
+    is_elementary_no_locus = mode_num in (20, 21, 22, 23)
+    is_elementary_no_arcs = mode_num in (18, 19, 20, 21, 22, 23)
+
+    if step_key != "s_base" and not is_elementary_no_locus:
         loc_b_dash_y = y_b_dash + 2.4 if abs(y_b_dash - loc_a_dash_y) > 4.5 else y_b_dash + 8.0
         loc_b_y = y_b - 6.8 if abs(y_b - loc_a_y) > 4.5 else y_b - 12.0
         ax.axhline(y_b_dash, linestyle="-.", color="#3b82f6", linewidth=1.25, alpha=0.95, zorder=2)
@@ -1343,14 +1456,14 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
         ax.text(min_x + 2.0, loc_b_dash_y, "Locus B'", color="#93c5fd", fontsize=8, fontweight="bold")
         ax.text(min_x + 2.0, loc_b_y, "Locus B", color="#93c5fd", fontsize=8, fontweight="bold")
 
-    if step_key in ("s_tl_first", "s_proj_to_locus", "s_arcs", "s_final"):
+    if step_key in ("s_tl_first", "s_proj_to_locus", "s_arcs", "s_final") and not is_elementary_no_arcs:
         ax.scatter([x_b1_dash, x_b2], [y_b_dash, y_b], color="#ffffff", edgecolors="#3b82f6", linewidth=1.1, s=50, zorder=8)
         ax.text(x_b1_dash + 2.4, y_b_dash + 2.2, "b1'", color="#93c5fd", fontsize=9, fontweight="bold")
         ax.text(x_b2 + 2.4, y_b - 6.8, "b2", color="#ffffff", fontsize=9, fontweight="bold")
         ax.plot([x0, x_b1_dash], [y_a_dash, y_b_dash], color="#93c5fd", linestyle="--", linewidth=1.6, zorder=5)
         ax.plot([x0, x_b2], [y_a, y_b], color="#60a5fa", linestyle="--", linewidth=1.6, zorder=5)
 
-    if step_key in ("s_proj_to_locus", "s_arcs", "s_final"):
+    if step_key in ("s_proj_to_locus", "s_arcs", "s_final") and not is_elementary_no_arcs:
         ax.plot([x_b2, x_b2], [y_a_dash, y_b], linestyle="--", color="#93c5fd", linewidth=1.4, zorder=5)
         ax.plot([x_b1_dash, x_b1_dash], [y_a, y_b_dash], linestyle="--", color="#3b82f6", linewidth=1.4, zorder=5)
         ax.scatter([x_b2], [y_a_dash], color="#93c5fd", s=34, zorder=7)
@@ -1364,11 +1477,17 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
         ax.text(x_proj_b - 7.5, y_b_dash + 2.8, "b'", color="#93c5fd", fontweight="bold", fontsize=9.5)
         ax.text(x_proj_b - 7.5, y_b - 7.5, "b", color="#ffffff", fontweight="bold", fontsize=9.5)
 
+        if mode_num == 9:
+            mx = x0 + d["x_m"]
+            ax.scatter([mx, mx], [d["y_m_fv"], d["y_m_tv"]], color="#60a5fa", edgecolors="#ffffff", linewidth=0.8, s=42, zorder=8)
+            ax.text(mx + 1.8, d["y_m_fv"] + 2.2, "m'", color="#93c5fd", fontsize=8.5, fontweight="bold")
+            ax.text(mx + 1.8, d["y_m_tv"] - 5.8, "m", color="#ffffff", fontsize=8.5, fontweight="bold")
+
         if step_key == "s_apparent":
             ax.plot([x0, x_proj_b], [y_a_dash, y_b_dash], color="#3b82f6", linewidth=2.2, zorder=5)
             ax.plot([x0, x_proj_b], [y_a, y_b], color="#ffffff", linewidth=2.0, zorder=5)
 
-    if step_key in ("s_arcs", "s_final"):
+    if step_key in ("s_arcs", "s_final") and not is_elementary_no_arcs and d["dx"] > 1e-4:
         _plot_compass_arc_and_extension(
             ax, cx=x0, cy=y_a_dash, rot_x=x_b2, rot_y=y_a_dash,
             app_x=x_proj_b, app_y=y_b_dash, tl_x=x_b2, tl_y=y_b,
@@ -1381,10 +1500,32 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
         )
 
     if step_key == "s_final":
-        ax.plot([x0, x_proj_b], [y_a_dash, y_b_dash], color="#3b82f6", linewidth=2.6, label="FV (a'b')", zorder=6)
-        ax.plot([x0, x_proj_b], [y_a, y_b], color="#ffffff", linewidth=2.4, label="TV (ab)", zorder=6)
-        ax.plot([x0, x_b1_dash], [y_a_dash, y_b_dash], color="#93c5fd", linestyle="--", linewidth=1.6, label="TL (a'b1')", zorder=5)
-        ax.plot([x0, x_b2], [y_a, y_b], color="#60a5fa", linestyle="--", linewidth=1.6, label="TL (ab2)", zorder=5)
+        ax.plot([x0, x_proj_b], [y_a_dash, y_b_dash], color="#3b82f6", linewidth=2.6, label=f"FV (a'b' = {d['fv_len']:.1f})", zorder=6)
+        ax.plot([x0, x_proj_b], [y_a, y_b], color="#ffffff", linewidth=2.4, label=f"TV (ab = {d['tv_len']:.1f})", zorder=6)
+        if not is_elementary_no_arcs:
+            ax.plot([x0, x_b1_dash], [y_a_dash, y_b_dash], color="#93c5fd", linestyle="--", linewidth=1.6, label=f"TL (θ={d['theta_deg']:.1f}°)", zorder=5)
+            ax.plot([x0, x_b2], [y_a, y_b], color="#60a5fa", linestyle="--", linewidth=1.6, label=f"TL (φ={d['phi_deg']:.1f}°)", zorder=5)
+
+        if d["dx"] > 1e-4:
+            _draw_dim_line(
+                ax,
+                (x0, 0.0),
+                (x_proj_b, 0.0),
+                f"Δx = {d['dx']:.1f} mm",
+                offset=(0.0, 4.5),
+                color="#93c5fd",
+            )
+        ax.text(
+            max_x - 3.0,
+            min_y + 3.0,
+            f"TL={d['tl']:.1f} | FV={d['fv_len']:.1f} | TV={d['tv_len']:.1f} | α={d['alpha_deg']:.1f}° | β={d['beta_deg']:.1f}°",
+            color="#93c5fd",
+            fontsize=7.6,
+            ha="right",
+            va="bottom",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#001033", edgecolor="#3b82f6", alpha=0.9),
+            zorder=9,
+        )
 
         if d.get("ht_x_off") is not None and abs(d["ht_x_off"]) <= 2.2 * max(d["tl"], 40.0):
             hx = x0 + d["ht_x_off"]
@@ -1433,9 +1574,13 @@ sol = solve_eg_problem(
         "plane_ang": plane_ang, "quadrant": quadrant,
         "l_ab": l_ab, "bear_ab": bear_ab, "slope_ab": slope_ab,
         "l_ac": l_ac, "bear_ac": bear_ac, "slope_ac": slope_ac,
+        "dir_ab": dir_ab, "dir_ac": dir_ac,
     },
 )
 steps = sol["steps"]
+
+if sol.get("feasibility_note"):
+    st.info(sol["feasibility_note"])
 
 # ==============================================================================
 # 2. STEP-BY-STEP CONSTRUCTION
@@ -1449,7 +1594,7 @@ for idx, (s_key, s_title, s_desc, s_guide) in enumerate(steps, start=1):
         st.write(s_desc)
         st.markdown(f'<div class="draw-guide"><strong>Drafting Note:</strong> {s_guide}</div>', unsafe_allow_html=True)
         fig_step = make_step_plot(s_key, sol, zoom_factor=1.0)
-        st.pyplot(fig_step, width="stretch")
+        st.pyplot(fig_step, use_container_width=True)
         plt.close(fig_step)
 
 # ==============================================================================
@@ -1485,5 +1630,127 @@ with st.container(border=True):
 
     final_key = "q6_s5" if sol.get("is_q6") else "s_final"
     final_fig = make_step_plot(final_key, sol, zoom_factor=1.0)
-    st.pyplot(final_fig, width="stretch")
+    st.pyplot(final_fig, use_container_width=True)
     plt.close(final_fig)
+
+
+# ==============================================================================
+# 4. WHOLE ASSIGNMENT: DRAWING SHEETS
+# ==============================================================================
+def solve_text(question):
+    mode_name, found = parse_eg_problem(question)
+    values = dict(found)
+    for name in ("tl", "tv", "fv", "theta", "phi"):
+        if name in found:
+            values[name + "_in"] = found[name]
+    return solve_eg_problem(int(mode_name[:2]), values)
+
+
+def sheet_plot(d, number):
+    fig, ax = plt.subplots(figsize=(11.7, 8.3), facecolor="white")
+
+    def line(p, q, lw=0.8, ls="-"):
+        ax.plot([p[0], q[0]], [p[1], q[1]], color="#222", lw=lw, ls=ls)
+
+    def name(p, text):
+        ax.plot(*p, ".", color="#222", ms=4)
+        ax.annotate(text, p, xytext=(4, 4), textcoords="offset points", fontsize=10)
+
+    def arc(c, p, q):
+        r = math.dist(c, p)
+        t1 = math.atan2(p[1] - c[1], p[0] - c[0])
+        t2 = math.atan2(q[1] - c[1], q[0] - c[0])
+        t = np.linspace(t1, t2, 60)
+        ax.plot(c[0] + r * np.cos(t), c[1] + r * np.sin(t), color="#555", lw=0.6)
+
+    if d.get("is_q6"):
+        q = d["q"]
+        size = max(q["l_ab"], q["l_ac"])
+        a, b, c = (0, -size), (q["xb"], q["yb"] - size), (q["xc"], q["yc"] - size)
+        top = size * 1.3
+        a1, b1, c1 = (0, top), (q["xb"], top + q["zb"]), (q["xc"], top + q["zc"])
+        c2 = (b[0] - q["bc_horiz"], b[1])
+        c21 = (c2[0], c1[1])
+        for p, r in ((a, b), (a, c), (b, c), (a1, b1), (a1, c1), (b1, c1)):
+            line(p, r, 1.3)
+        for p, r in ((a, a1), (b, b1), (c, c1), (c2, c21), (c2, b)):
+            line(p, r, 0.5, "--")
+        line(b1, c21, 1.3)
+        arc(b, c, c2)
+        for p, t in ((a, "a"), (b, "b"), (c, "c"), (c2, "c2"), (a1, "a'"),
+                     (b1, "b'"), (c1, "c'"), (c21, "c2'")):
+            name(p, t)
+        line((-size, 0), (size * 1.5, 0), 1)
+        answer = f"BC = {d['tl']:.2f} km\nSlope = {d['theta_deg']:.1f}°"
+    else:
+        ya1, ya, yb1, yb = d["y_a_fv"], d["y_a_tv"], d["y_b_fv"], d["y_b_tv"]
+        a1, a = (0, ya1), (0, ya)
+        b1, b = (d["dx"], yb1), (d["dx"], yb)
+        t1, t2 = (d["tv_len"], yb1), (d["fv_len"], yb)
+        p1, p2 = (d["tv_len"], ya), (d["fv_len"], ya1)
+        right = max(d["tl"], d["fv_len"], d["tv_len"]) + 15
+        for y in (ya1, ya, yb1, yb):
+            line((-10, y), (right, y), 0.4)
+        for p, r in ((a1, a), (b1, b), (t1, p1), (p2, t2)):
+            line(p, r, 0.5)
+        line(a1, b1, 1.5)
+        line(a, b, 1.5)
+        line(a1, t1)
+        line(a, t2)
+        arc(a1, b1, p2)
+        arc(a, b, p1)
+        for p, t in ((a1, "a'"), (a, "a"), (b1, "b'"), (b, "b"), (t1, "b1'"),
+                     (t2, "b2"), (p1, "b1"), (p2, "b2'")):
+            name(p, t)
+        left = -25
+        for x, y, mark, trace, start in (
+                (d["ht_x_off"], d["ht_y_val"], "h'", "h (HT)", a1),
+                (d["vt_x_off"], d["vt_y_val"], "v", "v' (VT)", a)):
+            if x is not None and abs(x) < 3 * d["tl"]:
+                line(start, (x, 0), 0.5, ":")
+                line(a if start == a1 else a1, (x, y), 0.5, ":")
+                line((x, 0), (x, y), 0.5)
+                name((x, 0), mark)
+                name((x, y), trace)
+                left = min(left, x - 15)
+        line((left, 0), (right, 0), 1)
+        ax.text(left, 2, "X")
+        ax.text(right, 2, "Y")
+        answer = (f"TL = {d['tl']:.2f} mm\nθ = {d['theta_deg']:.1f}°\nφ = {d['phi_deg']:.1f}°\n"
+                  f"α = {d['alpha_deg']:.1f}°\nβ = {d['beta_deg']:.1f}°\n"
+                  f"FV = {d['fv_len']:.1f} mm\nTV = {d['tv_len']:.1f} mm")
+    ax.text(0.98, 0.04, answer, transform=ax.transAxes, ha="right", va="bottom",
+            bbox=dict(fc="white", ec="#222"))
+    ax.text(0.02, 0.96, str(number), transform=ax.transAxes, fontsize=14,
+            bbox=dict(boxstyle="circle", fc="white", ec="#222"))
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    return fig
+
+
+questions = st.session_state.get("questions", [])
+if len(questions) > 1:
+    from matplotlib.backends.backend_pdf import PdfPages
+    st.subheader(f"Assignment Solutions ({len(questions)} Questions)")
+    pdf_buffer = io.BytesIO()
+    with PdfPages(pdf_buffer) as pdf:
+        for number, question in enumerate(questions, start=1):
+            with st.container(border=True):
+                st.markdown(f"### Question {number}")
+                st.write(question)
+                try:
+                    result = solve_text(question)
+                    if result["feasibility_note"]:
+                        st.info(result["feasibility_note"])
+                    sheet = sheet_plot(result, number)
+                    st.pyplot(sheet)
+                    pdf.savefig(sheet)
+                    plt.close(sheet)
+                    with st.expander("Step-by-step construction"):
+                        for key, title, description, guide in result["steps"]:
+                            st.markdown(f"**{title}**: {description} {guide}")
+                except Exception as error:
+                    st.error(f"Question {number} could not be solved: {error}")
+    st.download_button("Download all drawing sheets (PDF)", pdf_buffer.getvalue(),
+                       "assignment_solutions.pdf", "application/pdf")
