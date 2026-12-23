@@ -920,11 +920,10 @@ def solve_eg_problem(mode_num, inp):
         dh = tl * math.sin(math.radians(theta_in))
         dd = tl * math.sin(math.radians(phi_in))
         rem = tl**2 - dh**2 - dd**2
-        if rem <= 1.0:
-            feasibility_note = "Note: θ + φ exceeds 3D true-length projection limit; Δx is floored to preserve a readable construction."
-            dx = max(tl * math.cos(math.radians(max(theta_in, phi_in))), 14.0)
-        else:
-            dx = math.sqrt(rem)
+        if theta_in + phi_in > 90.0 + 1e-6:
+            raise ValueError(f"Impossible data: θ + φ = {theta_in + phi_in:g}°, but it cannot exceed 90°. Please check the question.")
+        rem = max(tl**2 - dh**2 - dd**2, 0.0)
+        dx = math.sqrt(rem)
         h_b = h_a + dh
         d_b = d_a + dd
 
@@ -1553,6 +1552,7 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
 
     ax.set_xlim(min_x, max_x)
     ax.set_ylim(min_y, max_y)
+    ax.set_aspect("equal", adjustable="datalim")
     ax.set_xticks([])
     ax.set_yticks([])
     for spine in ax.spines.values():
@@ -1561,22 +1561,26 @@ def make_step_plot(step_key, d, zoom_factor=1.0):
     return fig
 
 
-sol = solve_eg_problem(
-    mode_num,
-    {
-        "tl_in": tl_in, "tv_in": tv_in, "fv_in": fv_in,
-        "theta_in": theta_in, "phi_in": phi_in,
-        "h1": h1, "d1": d1, "h2": h2, "d2": d2,
-        "proj_dist": proj_dist, "known_true": known_true, "true_ang": true_ang,
-        "known_app": known_app, "app_ang": app_ang,
-        "h_mid": h_mid, "d_mid": d_mid, "ratio_m": ratio_m, "ratio_n": ratio_n,
-        "ht_dist": ht_dist, "vt_dist": vt_dist, "trace_kind": trace_kind,
-        "plane_ang": plane_ang, "quadrant": quadrant,
-        "l_ab": l_ab, "bear_ab": bear_ab, "slope_ab": slope_ab,
-        "l_ac": l_ac, "bear_ac": bear_ac, "slope_ac": slope_ac,
-        "dir_ab": dir_ab, "dir_ac": dir_ac,
-    },
-)
+try:
+    sol = solve_eg_problem(
+        mode_num,
+        {
+            "tl_in": tl_in, "tv_in": tv_in, "fv_in": fv_in,
+            "theta_in": theta_in, "phi_in": phi_in,
+            "h1": h1, "d1": d1, "h2": h2, "d2": d2,
+            "proj_dist": proj_dist, "known_true": known_true, "true_ang": true_ang,
+            "known_app": known_app, "app_ang": app_ang,
+            "h_mid": h_mid, "d_mid": d_mid, "ratio_m": ratio_m, "ratio_n": ratio_n,
+            "ht_dist": ht_dist, "vt_dist": vt_dist, "trace_kind": trace_kind,
+            "plane_ang": plane_ang, "quadrant": quadrant,
+            "l_ab": l_ab, "bear_ab": bear_ab, "slope_ab": slope_ab,
+            "l_ac": l_ac, "bear_ac": bear_ac, "slope_ac": slope_ac,
+            "dir_ab": dir_ab, "dir_ac": dir_ac,
+        },
+    )
+except ValueError as error:
+    st.error(str(error))
+    st.stop()
 steps = sol["steps"]
 
 if sol.get("feasibility_note"):
